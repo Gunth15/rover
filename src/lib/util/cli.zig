@@ -89,7 +89,7 @@ pub fn parse(w_err: *std.Io.Writer, w_out: *std.Io.Writer, args: std.process.Arg
 
     var iter = args.iterate();
     _ = iter.next();
-    const command = iter.next() orelse return args;
+    const command = iter.next() orelse exitHelp(w_out, HELP);
     if (std.mem.eql(u8, "help", command)) {
         cli.command = .help;
     } else if (std.mem.eql(u8, "run", command)) {
@@ -102,9 +102,9 @@ pub fn parse(w_err: *std.Io.Writer, w_out: *std.Io.Writer, args: std.process.Arg
         cli.command = .{ .config = .{} };
     } else if (std.mem.eql(u8, "migrations", command)) {
         cli.command = .{ .migrations = .{} };
-    } else exitError(w_err, HELP, "Invalid command: {s}", .{command orelse "NULL"});
+    } else exitError(w_err, HELP, "Invalid command: {s}", .{command});
 
-    cli.parseFlags(w_err, w_out, iter);
+    cli.parseFlags(w_err, w_out, &iter);
 
     return cli;
 }
@@ -120,17 +120,17 @@ pub const CLI = struct {
     } = .help,
     inline fn parseFlags(cli: *CLI, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         switch (cli.command) {
-            .run => |args| args.parseFlags(w_err, w_out, iter),
-            .routes => |args| args.parseFlags(w_err, w_out, iter),
-            .tests => |args| args.parseFlags(w_err, w_out, iter),
-            .config => |args| args.parseFlags(w_err, w_out, iter),
-            .migrations => |args| args.parseFlags(w_err, w_out, iter),
+            .run => |*args| args.parseFlags(w_err, w_out, iter),
+            .routes => |*args| args.parseFlags(w_err, w_out, iter),
+            .tests => |*args| args.parseFlags(w_err, w_out, iter),
+            .config => |*args| args.parseFlags(w_err, w_out, iter),
+            .migrations => |*args| args.parseFlags(w_err, w_out, iter),
             .help => exitHelp(w_out, HELP),
         }
     }
 };
 
-const RunArgs = struct {
+pub const RunArgs = struct {
     file: ?[:0]const u8 = null,
     memory: ?usize = null,
     config: ?[:0]const u8 = null,
@@ -168,13 +168,16 @@ const RunArgs = struct {
         exitError(w_err, HELPRUN, fmt, args);
     }
 };
-const TestArgs = struct {
+pub const TestArgs = struct {
     dir: ?[:0]const u8 = null,
+    config: ?[:0]const u8 = null,
     inline fn parseFlags(args: *TestArgs, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         while (iter.next()) |arg| {
             const flag = std.mem.sliceTo(arg, 0);
-            if (isarg(flag, "f", "file")) {
-                args.file = iter.next() orelse args.err(w_err, "File name expected", .{});
+            if (isarg(flag, "d", "dir")) {
+                args.dir = iter.next() orelse args.err(w_err, "Directory expected", .{});
+            } else if (isarg(flag, "c", "config")) {
+                args.config = iter.next() orelse args.err(w_err, "No config file specified", .{});
             } else if (isarg(flag, "h", "help")) {
                 return exitHelp(w_out, HELPTEST);
             } else args.err(w_err, "Invalid flag: {s}", .{flag});
@@ -184,13 +187,16 @@ const TestArgs = struct {
         exitError(w_err, HELPTEST, fmt, args);
     }
 };
-const RouteArgs = struct {
+pub const RouteArgs = struct {
     file: ?[:0]const u8 = null,
+    config: ?[:0]const u8 = null,
     inline fn parseFlags(args: *RouteArgs, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         while (iter.next()) |arg| {
             const flag = std.mem.sliceTo(arg, 0);
             if (isarg(flag, "f", "file")) {
                 args.file = iter.next() orelse args.err(w_err, "File name expected", .{});
+            } else if (isarg(flag, "c", "config")) {
+                args.config = iter.next() orelse args.err(w_err, "No config file specified", .{});
             } else if (isarg(flag, "h", "help")) {
                 return exitHelp(w_out, HELPROUTES);
             } else args.err(w_err, "Invalid flag: {s}", .{flag});
@@ -200,7 +206,7 @@ const RouteArgs = struct {
         exitError(w_err, HELPROUTES, fmt, args);
     }
 };
-const ConfigArgs = struct {
+pub const ConfigArgs = struct {
     config: ?[:0]const u8 = null,
     inline fn parseFlags(args: *ConfigArgs, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         while (iter.next()) |arg| {
@@ -217,67 +223,84 @@ const ConfigArgs = struct {
     }
 };
 
-const MigrationArgs = union(enum) {
-    create: [:0]const u8,
-    up: usize,
-    down: usize,
-    up_to: usize,
-    down_to: usize,
-    status,
-    help,
+pub const MigrationArgs = struct {
+    action: Action = .help,
+    config: ?[:0]const u8 = null,
+
+    const Action = union(enum) {
+        create: [:0]const u8,
+        up: usize,
+        down: usize,
+        up_to: usize,
+        down_to: usize,
+        status,
+        version,
+        help,
+    };
+
     inline fn parseFlags(args: *MigrationArgs, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         const command = iter.next() orelse args.err(w_err, "Expected a command", .{});
         if (std.mem.eql(u8, "create", command)) {
-            const migration_name = iter.next();
-            args = .{ .create = migration_name };
+            const migration_name = iter.next() orelse args.err(w_err, "Migration name expected", .{});
+            args.action = .{ .create = migration_name };
         } else if (std.mem.eql(u8, "up", command)) {
-            const number = number: {
-                const maybe_number = iter.next() or break :number std.math.maxInt(usize);
-                break :number parseInt(maybe_number) catch args.err(w_err, "Invalid number up: {s}", .{maybe_number.?});
-            };
-            args = .{ .up = number };
+            args.action = .{ .up = args.parseCount("up", w_err, iter) };
         } else if (std.mem.eql(u8, "down", command)) {
-            const number = number: {
-                const maybe_number = iter.next() or break :number std.math.maxInt(usize);
-                break :number parseInt(maybe_number) catch args.err(w_err, "Invalid number down: {s}", .{maybe_number.?});
-            };
-            args = .{ .down = number };
-        } else if (std.mem.eql(u8, "up_to", command)) {} else if (std.mem.eql(u8, "down_to", command)) {
-            const number = number: {
-                const maybe_number = iter.next() or break :number std.math.maxInt(usize);
-                break :number parseInt(maybe_number) catch args.err(w_err, "Invalid number down: {s}", .{maybe_number.?});
-            };
-            args = .{ .up_to = number };
+            args.action = .{ .down = args.parseCount("down", w_err, iter) };
+        } else if (std.mem.eql(u8, "up-to", command) or std.mem.eql(u8, "up_to", command)) {
+            args.action = .{ .up_to = args.parseVersion("up-to", w_err, iter) };
+        } else if (std.mem.eql(u8, "down-to", command) or std.mem.eql(u8, "down_to", command)) {
+            args.action = .{ .down_to = args.parseVersion("down-to", w_err, iter) };
         } else if (std.mem.eql(u8, "status", command)) {
-            args = .{.status};
-        } else if (std.mem.eql(u8, "help", command)) exitHelp(w_out, HELPMIGRATIONS)
-        //
-        else args.err(w_err, "Invalid command: {s}", .{command});
+            args.action = .status;
+        } else if (std.mem.eql(u8, "version", command)) {
+            args.action = .version;
+        } else if (std.mem.eql(u8, "help", command)) {
+            exitHelp(w_out, HELPMIGRATIONS);
+        } else args.err(w_err, "Invalid command: {s}", .{command});
+
+        while (iter.next()) |arg| {
+            const flag = std.mem.sliceTo(arg, 0);
+            if (isarg(flag, "c", "config")) {
+                args.config = iter.next() orelse args.err(w_err, "No config file specified", .{});
+            } else if (isarg(flag, "h", "help")) {
+                exitHelp(w_out, HELPMIGRATIONS);
+            } else args.err(w_err, "Invalid flag: {s}", .{flag});
+        }
+    }
+    inline fn parseCount(args: *MigrationArgs, comptime name: []const u8, w_err: *std.Io.Writer, iter: *std.process.Args.Iterator) usize {
+        const maybe_number = iter.next() orelse return std.math.maxInt(usize);
+        return parseInt(maybe_number) catch args.err(w_err, "Invalid number of migrations to " ++ name ++ ": {s}", .{maybe_number});
+    }
+    inline fn parseVersion(args: *MigrationArgs, comptime name: []const u8, w_err: *std.Io.Writer, iter: *std.process.Args.Iterator) usize {
+        const maybe_number = iter.next() orelse args.err(w_err, "Version expected for " ++ name, .{});
+        return parseInt(maybe_number) catch args.err(w_err, "Invalid version for " ++ name ++ ": {s}", .{maybe_number});
     }
     inline fn err(_: *MigrationArgs, w_err: *std.Io.Writer, comptime fmt: []const u8, args: anytype) noreturn {
         exitError(w_err, HELPMIGRATIONS, fmt, args);
     }
 };
 
-inline fn isarg(comptime flag: []const u8, comptime short: []const u8, long: [:0]const u8) bool {
+inline fn isarg(flag: []const u8, comptime short: []const u8, long: [:0]const u8) bool {
     return std.mem.eql(u8, flag, "-" ++ short) or std.mem.eql(u8, flag, "--" ++ long);
 }
 
 inline fn parseInt(maybe_arg: ?[:0]const u8) error{InvalidArg}!usize {
-    const arg = maybe_arg orelse error.InvalidArg;
+    const arg = maybe_arg orelse return error.InvalidArg;
     return std.fmt.parseInt(usize, arg, 0) catch return error.InvalidArg;
 }
 inline fn parseIP(maybe_arg: ?[:0]const u8) error{InvalidArg}!std.Io.net.IpAddress {
     const addr = maybe_arg orelse return error.InvalidArg;
-    return std.Io.net.IpAddress(usize, addr, 0) catch return error.InvalidArg;
+    return std.Io.net.IpAddress.parseLiteral(addr) catch error.InvalidArg;
 }
 inline fn exitError(w_err: *std.Io.Writer, help: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
-    defer w_err.flush();
     w_err.print(fmt ++ "\n", args) catch {};
     w_err.writeAll(help) catch {};
+    w_err.flush() catch {};
     std.process.exit(1);
 }
 inline fn exitHelp(w_out: *std.Io.Writer, help: []const u8) noreturn {
     w_out.writeAll(help) catch {};
+    w_out.flush() catch {};
     std.process.exit(0);
 }

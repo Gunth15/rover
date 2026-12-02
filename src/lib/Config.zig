@@ -2,7 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const lib = @import("lib.zig");
 const Lua = lib.Lua;
-const cli = lib.Util.parser;
 
 const Config = @This();
 
@@ -11,6 +10,8 @@ address: std.Io.net.IpAddress,
 memory: ?usize,
 max_read: usize,
 main_file: [:0]const u8,
+migration_dir: [:0]const u8,
+database: [:0]const u8,
 single_threaded: bool,
 lua_threads: usize,
 
@@ -27,6 +28,8 @@ pub const Partial = struct {
     memory: ?usize = null,
     max_read: ?usize = null,
     main_file: ?[:0]const u8 = null,
+    migration_dir: ?[:0]const u8 = null,
+    database: ?[:0]const u8 = null,
     single_threaded: ?bool = null,
     lua_threads: ?usize = null,
 
@@ -38,15 +41,27 @@ pub const Partial = struct {
         return out;
     }
 
-    pub inline fn fromArgs(args: cli.Args) Partial {
-        return .{
-            .address = args.addr,
-            .memory = args.memory,
-            .max_read = args.read,
-            .main_file = args.file,
-            .single_threaded = args.single_threaded,
-            .lua_threads = args.lua_threads,
-        };
+    pub inline fn fromArgs(args: anytype) Partial {
+        var partial: Partial = .{};
+
+        const info = @typeInfo(@TypeOf(args)).@"struct";
+        inline for (info.field_names) |field_name| {
+            if (comptime std.mem.eql(u8, field_name, "addr")) {
+                partial.address = @field(args, field_name);
+            } else if (comptime std.mem.eql(u8, field_name, "memory")) {
+                partial.memory = @field(args, field_name);
+            } else if (comptime std.mem.eql(u8, field_name, "read")) {
+                partial.max_read = @field(args, field_name);
+            } else if (comptime std.mem.eql(u8, field_name, "file")) {
+                partial.main_file = @field(args, field_name);
+            } else if (comptime std.mem.eql(u8, field_name, "single_threaded")) {
+                partial.single_threaded = @field(args, field_name);
+            } else if (comptime std.mem.eql(u8, field_name, "lua_threads")) {
+                partial.lua_threads = @field(args, field_name);
+            }
+        }
+
+        return partial;
     }
 
     pub inline fn fromLua(io: std.Io, alloc: std.mem.Allocator, file_path: [:0]const u8) Error!Partial {
@@ -77,6 +92,12 @@ pub const Partial = struct {
             // Copy out of Lua-owned memory before lua.deinit().
             p.main_file = try alloc.dupeSentinel(u8, s, 0);
         }
+        if (try readGlobal(&lua, Lua.String, "MIGRATIONS", .string)) |s| {
+            p.migration_dir = try alloc.dupeSentinel(u8, s, 0);
+        }
+        if (try readGlobal(&lua, Lua.String, "DATABASE", .string)) |s| {
+            p.database = try alloc.dupeSentinel(u8, s, 0);
+        }
         if (try readGlobal(&lua, Lua.Bool, "SINGLE_THREADED", .bool)) |b| {
             p.single_threaded = b;
         }
@@ -104,15 +125,18 @@ inline fn defaults() Partial {
         .memory = null,
         .max_read = 4096,
         .main_file = "main.lua",
+        .migration_dir = "migrations",
+        .database = "database.sql",
         .single_threaded = false,
         .lua_threads = std.Thread.getCpuCount() catch 1,
     };
 }
 
 pub fn load(
-    config_path: [:0]const u8,
+    config_path_opt: ?[:0]const u8,
     cli_partial: Partial,
 ) Error!Config {
+    const config_path = config_path_opt orelse "config.lua";
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -130,6 +154,8 @@ pub fn load(
         .memory = merged.memory,
         .max_read = merged.max_read.?,
         .main_file = try a.dupeSentinel(u8, merged.main_file.?, 0),
+        .migration_dir = try a.dupeSentinel(u8, merged.migration_dir.?, 0),
+        .database = try a.dupeSentinel(u8, merged.database.?, 0),
         .single_threaded = merged.single_threaded.?,
         .lua_threads = if (merged.single_threaded.?) 1 else merged.lua_threads.?,
     };

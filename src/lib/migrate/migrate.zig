@@ -33,6 +33,11 @@ const GET_CURRENT_VERSION =
     \\WHERE applied_at IS NOT NULL
     \\;
 ;
+const GET_MAX_VERSION =
+    \\SELECT COALESCE(MAX(version),0)
+    \\FROM rover_migrations
+    \\;
+;
 
 const UPDATE_APPLIED_AT =
     \\UPDATE rover_migrations
@@ -52,11 +57,7 @@ const GET_MIGRATIONS_UP_TO_N =
 const GET_MIGRATIONS_DOWN_TO_N =
     \\SELECT version, name, applied_at
     \\FROM rover_migrations 
-    \\WHERE version >= ? AND version < (
-    \\  SELECT COALESCE(MAX(version),0)
-    \\  FROM rover_migrations
-    \\  WHERE applied_at IS NOT NULL
-    \\)
+    \\WHERE version > ? AND applied_at IS NOT NULL
     \\ORDER BY version DESC; 
 ;
 const DELETE_MIGRATION =
@@ -226,27 +227,41 @@ pub fn downTo(
     var db = try initDb(io, migration_dir, database_file);
     defer db.close();
 
-    var get_smt = try db.prepare(GET_MIGRATIONS_DOWN_TO_N);
-    defer get_smt.finalize();
+    // SQLite does not allow deleting from a table while a query over that
+    // table is still active, so collect the migrations first.
+    const OwnedMigrationRow = struct {
+        version: u64,
+        name: []u8,
+    };
+    var rows: std.ArrayList(OwnedMigrationRow) = .empty;
+    defer {
+        for (rows.items) |row| allocator.free(row.name);
+        rows.deinit(allocator);
+    }
 
-    try get_smt.bind(1, version);
+    {
+        var get_smt = try db.prepare(GET_MIGRATIONS_DOWN_TO_N);
+        defer get_smt.finalize();
 
-    var iter = get_smt.Query(MigrationRow);
+        try get_smt.bind(1, version);
+
+        var iter = get_smt.Query(MigrationRow);
+
+        while (try iter.next()) {
+            const row: MigrationRow = try iter.row();
+            const name = try allocator.dupe(u8, row.name.data);
+            errdefer allocator.free(name);
+
+            try rows.append(allocator, .{ .version = row.version, .name = name });
+        }
+    }
 
     var del_smt = try db.prepare(DELETE_MIGRATION);
     defer del_smt.finalize();
 
-    while (try iter.next()) {
-        const row: MigrationRow = try iter.row();
-
-        //if not applied, apply it
-        if (row.applied_at != null) continue;
-
-        //Parse Migration file
-        const fname = row.name;
-
+    for (rows.items) |row| {
         // Run necesarry migration
-        const file = try migration_dir.openFile(io, fname.data, .{});
+        const file = try migration_dir.openFile(io, row.name, .{});
         defer file.close(io);
 
         var reader = file.reader(io, &rbuff);
@@ -262,6 +277,64 @@ pub fn downTo(
         try del_smt.reset();
     }
 }
+
+inline fn currentVersion(db: *Sql) !u64 {
+    var stmt = try db.prepare(GET_CURRENT_VERSION);
+    defer stmt.finalize();
+
+    return (try stmt.QueryOnce(struct { u64 })).@"0";
+}
+
+inline fn maxVersion(db: *Sql) !u64 {
+    var stmt = try db.prepare(GET_MAX_VERSION);
+    defer stmt.finalize();
+
+    return (try stmt.QueryOnce(struct { u64 })).@"0";
+}
+
+/// Applies `count` migrations. If `count` is larger than the number of
+/// migrations that are available, every remaining migration is applied.
+pub fn up(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    migration_dir: std.Io.Dir,
+    database_file: [:0]const u8,
+    count: u64,
+) !void {
+    const target = target: {
+        var db = try initDb(io, migration_dir, database_file);
+        defer db.close();
+
+        const current = try currentVersion(&db);
+        const max = try maxVersion(&db);
+
+        // Saturating so a very large `count` cannot overflow.
+        break :target @min(current +| count, max);
+    };
+
+    try upTo(io, allocator, migration_dir, database_file, target);
+}
+
+/// Rolls back `count` migrations. If `count` is larger than the current
+/// database version, the database is rolled back to version zero.
+pub fn down(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    migration_dir: std.Io.Dir,
+    database_file: [:0]const u8,
+    count: u64,
+) !void {
+    const target = target: {
+        var db = try initDb(io, migration_dir, database_file);
+        defer db.close();
+
+        // Saturating subtraction clamps the target version at zero.
+        break :target try currentVersion(&db) -| count;
+    };
+
+    try downTo(io, allocator, migration_dir, database_file, target);
+}
+
 pub fn getVersion(
     io: std.Io,
     writer: *std.Io.Writer,
@@ -273,12 +346,12 @@ pub fn getVersion(
     var stmt = try db.prepare(GET_CURRENT_VERSION);
     defer stmt.finalize();
 
-    const version, _ = try stmt.QueryOnce(struct { u64 });
-    writer.print("Database version: {d:0>4}\n", .{version});
+    const version = (try stmt.QueryOnce(struct { u64 })).@"0";
+    try writer.print("Database version: {d:0>4}\n", .{version});
 }
 pub fn status(
     io: std.Io,
-    writer: std.Io.Writer,
+    writer: *std.Io.Writer,
     migration_dir: std.Io.Dir,
     database_file: [:0]const u8,
 ) !void {
@@ -289,12 +362,12 @@ pub fn status(
 
     writer.writeAll("Applied At                  Migration  \n") catch {};
     writer.writeAll("=======================================\n") catch {};
-    const iter = stmt.Query(MigrationRow);
+    var iter = stmt.Query(MigrationRow);
     while (try iter.next()) {
         const mig = try iter.row();
         writer.print("{s} -- {s}\n", .{
-            mig.applied_at.?,
-            mig.name,
+            mig.applied_at.?.data,
+            mig.name.data,
         }) catch {};
     }
 }
@@ -357,6 +430,46 @@ const TEST_MIGRATION =
     \\DROP TABLE books;
     \\
 ;
+
+fn createTestMigration(
+    io: std.Io,
+    migration_dir: std.Io.Dir,
+    database_file: [:0]const u8,
+    name: []const u8,
+    sql: []const u8,
+) !void {
+    try create(io, migration_dir, database_file, name);
+
+    var fname_buf: [256]u8 = undefined;
+    const fname = try std.fmt.bufPrint(&fname_buf, "0000_{s}.sql", .{name});
+
+    const file = try migration_dir.openFile(io, fname, .{ .mode = .write_only });
+    defer file.close(io);
+
+    try file.writeStreamingAll(io, sql);
+}
+
+fn tableExists(database_file: [:0]const u8, table: []const u8) !bool {
+    var db = try Sql.open(database_file);
+    defer db.close();
+
+    var stmt = try db.prepare(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;",
+    );
+    defer stmt.finalize();
+
+    try stmt.bind(1, Sql.Text{ .data = table });
+
+    const count = (try stmt.QueryOnce(struct { u64 })).@"0";
+    return count > 0;
+}
+
+fn testDatabaseVersion(database_file: [:0]const u8) !u64 {
+    var db = try Sql.open(database_file);
+    defer db.close();
+
+    return currentVersion(&db);
+}
 test "create migration file" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -430,4 +543,123 @@ test "can rollback db" {
         std.testing.failPrint("Failed to update test: {s}", .{err});
         return e;
     };
+}
+
+const FIRST_MIGRATION =
+    \\-- RoverUp
+    \\CREATE TABLE first_migration (id INTEGER PRIMARY KEY);
+    \\
+    \\-- RoverDown
+    \\DROP TABLE first_migration;
+;
+const SECOND_MIGRATION =
+    \\-- RoverUp
+    \\CREATE TABLE second_migration (id INTEGER PRIMARY KEY);
+    \\
+    \\-- RoverDown
+    \\DROP TABLE second_migration;
+;
+const THIRD_MIGRATION =
+    \\-- RoverUp
+    \\CREATE TABLE third_migration (id INTEGER PRIMARY KEY);
+    \\
+    \\-- RoverDown
+    \\DROP TABLE third_migration;
+;
+
+test "up applies the requested number of migrations" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
+    defer {
+        tmp.cleanup();
+        db_name.deinit(allocator);
+    }
+    const db: [:0]const u8 = @ptrCast(db_name.items);
+
+    try createTestMigration(io, migration_dir, db, "first", FIRST_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "second", SECOND_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "third", THIRD_MIGRATION);
+
+    try up(io, allocator, migration_dir, db, 2);
+
+    try std.testing.expect(try tableExists(db, "first_migration"));
+    try std.testing.expect(try tableExists(db, "second_migration"));
+    try std.testing.expect(!try tableExists(db, "third_migration"));
+    try std.testing.expectEqual(2, try testDatabaseVersion(db));
+}
+
+test "up stops at the newest migration when asked for too many" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
+    defer {
+        tmp.cleanup();
+        db_name.deinit(allocator);
+    }
+    const db: [:0]const u8 = @ptrCast(db_name.items);
+
+    try createTestMigration(io, migration_dir, db, "first", FIRST_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "second", SECOND_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "third", THIRD_MIGRATION);
+
+    try up(io, allocator, migration_dir, db, 1);
+    try std.testing.expectEqual(1, try testDatabaseVersion(db));
+
+    try up(io, allocator, migration_dir, db, 100);
+
+    try std.testing.expect(try tableExists(db, "first_migration"));
+    try std.testing.expect(try tableExists(db, "second_migration"));
+    try std.testing.expect(try tableExists(db, "third_migration"));
+    try std.testing.expectEqual(3, try testDatabaseVersion(db));
+}
+
+test "down rolls back the requested number of migrations" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
+    defer {
+        tmp.cleanup();
+        db_name.deinit(allocator);
+    }
+    const db: [:0]const u8 = @ptrCast(db_name.items);
+
+    try createTestMigration(io, migration_dir, db, "first", FIRST_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "second", SECOND_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "third", THIRD_MIGRATION);
+    try up(io, allocator, migration_dir, db, 3);
+
+    try down(io, allocator, migration_dir, db, 1);
+
+    try std.testing.expect(try tableExists(db, "first_migration"));
+    try std.testing.expect(try tableExists(db, "second_migration"));
+    try std.testing.expect(!try tableExists(db, "third_migration"));
+    try std.testing.expectEqual(2, try testDatabaseVersion(db));
+}
+
+test "down stops at zero when asked to roll back too many migrations" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
+    defer {
+        tmp.cleanup();
+        db_name.deinit(allocator);
+    }
+    const db: [:0]const u8 = @ptrCast(db_name.items);
+
+    try createTestMigration(io, migration_dir, db, "first", FIRST_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "second", SECOND_MIGRATION);
+    try createTestMigration(io, migration_dir, db, "third", THIRD_MIGRATION);
+    try up(io, allocator, migration_dir, db, 3);
+
+    try down(io, allocator, migration_dir, db, 100);
+
+    try std.testing.expect(!try tableExists(db, "first_migration"));
+    try std.testing.expect(!try tableExists(db, "second_migration"));
+    try std.testing.expect(!try tableExists(db, "third_migration"));
+    try std.testing.expectEqual(0, try testDatabaseVersion(db));
 }

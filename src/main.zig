@@ -5,30 +5,31 @@ const Lua = lib.Lua;
 const Runtime = lib.Runtime;
 const route = lib.Router;
 const Router = route.Router(c_int, .{ .lua = true });
-const parse = lib.Util.cli.parse;
-const CLI = lib.Util.cli.CLI;
+const cli = lib.Util.cli;
 const Config = lib.Config;
 const migrate = lib.migrate;
 
 pub fn main(init: std.process.Init) !void {
     var wbuff: [4096]u8 = undefined;
     var w_out = std.Io.File.stdout().writer(init.io, &wbuff);
+    defer w_out.flush() catch {};
 
     var ebuff: [4096]u8 = undefined;
     var w_err = std.Io.File.stderr().writer(init.io, &ebuff);
+    defer w_err.flush() catch {};
 
-    const cli = parse(w_err, w_out, init.minimal.args);
-    switch (cli.command) {
-        .run => return run(cli),
-        .routes => return routes(cli),
-        .tests => return tests(cli),
-        .config => return config(cli),
-        .migrations => return migrations(cli),
-        else => @panic("Command recognized, but does not do anything.... FATAL"),
+    const parsed = cli.parse(&w_err.interface, &w_out.interface, init.minimal.args);
+    switch (parsed.command) {
+        .run => |args| return run(args),
+        .routes => |args| return routes(args),
+        .tests => |args| return tests(args),
+        .config => |args| return config(args),
+        .migrations => |args| return migrations(args),
+        .help => return,
     }
 }
 
-inline fn run(args: Cli) !void {
+inline fn run(args: cli.RunArgs) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -68,7 +69,7 @@ inline fn run(args: Cli) !void {
     try runtime.serve(conf.address, .fromMilliseconds(500));
 }
 
-inline fn routes(args: Cli) !void {
+inline fn routes(args: cli.RouteArgs) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -95,7 +96,7 @@ inline fn routes(args: Cli) !void {
     runtime.router.?.print(alloc, &writer.interface);
 }
 
-inline fn tests(cli: Cli) !void {
+inline fn tests(args: cli.TestArgs) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -116,7 +117,7 @@ inline fn tests(cli: Cli) !void {
 }
 
 //TODO: make config file a general setting
-inline fn config(cli: Cli) !void {
+inline fn config(args: cli.ConfigArgs) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -132,8 +133,8 @@ inline fn config(cli: Cli) !void {
     try runtime.printConfigFile();
 }
 
-inline fn migrations(cli: CLI) !void {
-    var conf = try Config.load(cli.config, .fromArgs(cli));
+inline fn migrations(args: cli.MigrationArgs) !void {
+    var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -144,17 +145,21 @@ inline fn migrations(cli: CLI) !void {
     defer threaded.deinit();
     const io = threaded.io();
 
+    const migration_dir = try std.Io.Dir.cwd().openDir(io, conf.migration_dir, .{ .iterate = true });
+    defer migration_dir.close(io);
+
     var buff: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writer(io, &buff);
     defer writer.flush() catch {};
 
-    switch (cli.command.migrations) {
-        .create => |fname| migrate.create(io, conf.migration_dir, conf.database, fname),
-        .status => migrate.status(io, writer, conf.migration_dir, conf.database),
-        .up => |num| migrate.up(io, alloc, conf.migration_dir, conf.database, num),
-        .down => |num| migrate.down(io, alloc, conf.migration_dir, conf.database, num),
-        .up_to => |version| migrate.upTo(io, alloc, conf.migration_dir, conf.database, version),
-        .down_to => |version| migrate.downTo(io, alloc, conf.migration_dir, conf.database, version),
-        else => unreachable,
+    switch (args.action) {
+        .create => |fname| try migrate.create(io, migration_dir, conf.database, fname),
+        .status => try migrate.status(io, &writer.interface, migration_dir, conf.database),
+        .up => |num| try migrate.up(io, alloc, migration_dir, conf.database, num),
+        .down => |num| try migrate.down(io, alloc, migration_dir, conf.database, num),
+        .up_to => |version| try migrate.upTo(io, alloc, migration_dir, conf.database, version),
+        .down_to => |version| try migrate.downTo(io, alloc, migration_dir, conf.database, version),
+        .version => try migrate.getVersion(io, &writer.interface, migration_dir, conf.database),
+        .help => {},
     }
 }

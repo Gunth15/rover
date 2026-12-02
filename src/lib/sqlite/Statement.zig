@@ -62,26 +62,30 @@ pub inline fn row(stmt: *Statement, T: type) TypeError!T {
 //NOTE: blobs and strings are borrowed
 pub inline fn column(stmt: *Statement, T: type, i: usize) TypeError!T {
     const info = @typeInfo(T);
+    const Child = switch (info) {
+        .optional => |optional| optional.child,
+        else => T,
+    };
 
     switch (c.sqlite3_column_type(stmt.stmt, i)) {
         c.SQLITE_INTEGER => {
-            if (info != .int) return TypeError.ExpectedInt64;
+            if (@typeInfo(Child) != .int) return TypeError.ExpectedInt64;
             const int: i64 = c.sqlite3_column_int64(stmt.stmt, i);
             return @intCast(int);
         },
         c.SQLITE_FLOAT => {
-            if (info != .float) return TypeError.ExpectedFloat;
+            if (@typeInfo(Child) != .float) return TypeError.ExpectedFloat;
             const float: f64 = c.sqlite3_column_double(stmt.stmt, i);
             return @floatCast(float);
         },
         c.SQLITE_TEXT => {
-            if (T != sqlite.Text) return TypeError.ExpectedText;
+            if (Child != sqlite.Text) return TypeError.ExpectedText;
             const len: u64 = @intCast(c.sqlite3_column_bytes(stmt.stmt, i));
             const text: [*]const u8 = @ptrCast(@alignCast(c.sqlite3_column_text(stmt.stmt, i)));
             return sqlite.Text{ .data = text[0..len] };
         },
         c.SQLITE_BLOB => {
-            if (T != sqlite.Blob) return TypeError.ExpectedBlob;
+            if (Child != sqlite.Blob) return TypeError.ExpectedBlob;
             const len: u64 = @intCast(c.sqlite3_column_bytes(stmt.stmt, i));
             const blob: [*]const u8 = @ptrCast(@alignCast(c.sqlite3_column_blob(stmt.stmt, i)));
             return sqlite.Blob{ .data = blob[0..len] };
