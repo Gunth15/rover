@@ -5,102 +5,30 @@ const Lua = lib.Lua;
 const Runtime = lib.Runtime;
 const route = lib.Router;
 const Router = route.Router(c_int, .{ .lua = true });
-const parser = lib.Util.parser;
+const parse = lib.Util.cli.parse;
+const CLI = lib.Util.cli.CLI;
 const Config = lib.Config;
-const main_log = @import("std").log.scoped(.start_up);
+const migrate = lib.migrate;
 
-var SHUTDOWN = false;
+pub fn main(init: std.process.Init) !void {
+    var wbuff: [4096]u8 = undefined;
+    var w_out = std.Io.File.stdout().writer(init.io, &wbuff);
 
-const HELP =
-    \\Rover 0.0.1
-    \\Cameron W.
-    \\
-    \\Usage: rover <command> [options]
-    \\
-    \\Commands:
-    \\  run                 Runs a Rover program(defaults to main.lua)
-    \\  help                Show all commands
-    \\  routes              Displays all routes
-    \\  tests               Runs test out of the test directory(defaults to ./test)
-    \\  config              Print the current configuration
-    \\
-;
-const HELPRUN =
-    \\Rover 0.0.1
-    \\Cameron W.
-    \\
-    \\Usage:
-    \\  rover run [options]
-    \\
-    \\Options:
-    \\  -m, --memory <bytes>      Limits memory allocations made by the entire process.
-    \\  -c, --config <path>       Specify config file
-    \\  -r, --read <bytes>        Max read buffer per connection (rounded to power of two)
-    \\  -f, --file <path>         Lua script to execute
-    \\  -a, --addr <addr:port>    Address to bind (e.g. 127.0.0.1:8080)
-    \\  -s, --single_threaded     Runs server in single threaded mode
-    \\  -l, --lua_threads         Number of threads dedicated to lua workers
-    \\  -h, --help                Show this help message
-    \\
-;
-const HELPROUTES =
-    \\Rover 0.0.1
-    \\Cameron W.
-    \\
-    \\Usage:
-    \\  rover routes [options]
-    \\
-    \\Options:
-    \\  -f, --file <path>         Lua script to execute
-    \\  -h, --help                Show this help message
-    \\
-;
+    var ebuff: [4096]u8 = undefined;
+    var w_err = std.Io.File.stderr().writer(init.io, &ebuff);
 
-const HELPTEST =
-    \\Rover 0.0.1
-    \\Cameron W.
-    \\
-    \\Usage:
-    \\  rover tests [options]
-    \\
-    \\Options:
-    \\  -d, --dir <dir>         Directory to look for test
-    \\  -h, --help              Show this help message
-    \\
-;
-const HELPCONFIG =
-    \\Rover 0.0.1
-    \\Cameron W.
-    \\
-    \\Usage:
-    \\  rover config 
-    \\
-    \\Options:
-    \\  -c, --config <path>       Specify config file
-;
-
-pub fn main(init: std.process.Init.Minimal) !void {
-    const args = parser.parse(init.args);
-    switch (args.command) {
-        .help => return help(),
-        .run => return run(args),
-        .routes => return routes(args),
-        .tests => return tests(args),
-        .config => return config(args),
+    const cli = parse(w_err, w_out, init.minimal.args);
+    switch (cli.command) {
+        .run => return run(cli),
+        .routes => return routes(cli),
+        .tests => return tests(cli),
+        .config => return config(cli),
+        .migrations => return migrations(cli),
+        else => @panic("Command recognized, but does not do anything.... FATAL"),
     }
 }
 
-inline fn fatal(comptime fmt: []const u8, args: anytype, status: u8) noreturn {
-    main_log.err(fmt, args);
-    std.process.exit(status);
-}
-
-inline fn run(args: parser.Args) !void {
-    if (args.help) {
-        var threaded = std.Io.Threaded.init_single_threaded;
-        std.Io.File.stdout().writeStreamingAll(threaded.io(), HELPRUN) catch {};
-    }
-
+inline fn run(args: Cli) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -118,7 +46,6 @@ inline fn run(args: parser.Args) !void {
     }
 
     const alloc = debug_allocator.allocator();
-
     var threaded = if (conf.single_threaded) std.Io.Threaded.init_single_threaded else std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -141,21 +68,7 @@ inline fn run(args: parser.Args) !void {
     try runtime.serve(conf.address, .fromMilliseconds(500));
 }
 
-inline fn help() !void {
-    var threaded = std.Io.Threaded.init_single_threaded;
-    const io = threaded.io();
-
-    std.Io.File.stdout().writeStreamingAll(io, HELP) catch {};
-    return;
-}
-
-inline fn routes(args: parser.Args) !void {
-    if (args.help) {
-        var threaded = std.Io.Threaded.init_single_threaded;
-        const io = threaded.io();
-        std.Io.File.stdout().writeStreamingAll(io, HELPROUTES) catch {};
-    }
-
+inline fn routes(args: Cli) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -182,13 +95,7 @@ inline fn routes(args: parser.Args) !void {
     runtime.router.?.print(alloc, &writer.interface);
 }
 
-inline fn tests(args: parser.Args) !void {
-    if (args.help) {
-        var threaded = std.Io.Threaded.init_single_threaded;
-        const io = threaded.io();
-        std.Io.File.stdout().writePositionalAll(io, HELPTEST, 0) catch {};
-    }
-
+inline fn tests(cli: Cli) !void {
     var conf = try Config.load(args.config, .fromArgs(args));
     defer conf.deinit();
 
@@ -208,8 +115,8 @@ inline fn tests(args: parser.Args) !void {
     try runtime.runTestMode("test");
 }
 
-//TODO: make config file a genral setting
-inline fn config(args: parser.Args) !void {
+//TODO: make config file a general setting
+inline fn config(cli: Cli) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -218,11 +125,36 @@ inline fn config(args: parser.Args) !void {
     defer threaded.deinit();
     const io = threaded.io();
 
-    if (args.help) std.Io.File.stdout().writePositionalAll(io, HELPCONFIG, 0) catch {};
-
     var runtime: Runtime = try .init(alloc, io, .{});
     defer runtime.deinit();
 
     try runtime.initVms(null, args.config);
     try runtime.printConfigFile();
+}
+
+inline fn migrations(cli: CLI) !void {
+    var conf = try Config.load(cli.config, .fromArgs(cli));
+    defer conf.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var buff: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &buff);
+    defer writer.flush() catch {};
+
+    switch (cli.command.migrations) {
+        .create => |fname| migrate.create(io, conf.migration_dir, conf.database, fname),
+        .status => migrate.status(io, writer, conf.migration_dir, conf.database),
+        .up => |num| migrate.up(io, alloc, conf.migration_dir, conf.database, num),
+        .down => |num| migrate.down(io, alloc, conf.migration_dir, conf.database, num),
+        .up_to => |version| migrate.upTo(io, alloc, conf.migration_dir, conf.database, version),
+        .down_to => |version| migrate.downTo(io, alloc, conf.migration_dir, conf.database, version),
+        else => unreachable,
+    }
 }
