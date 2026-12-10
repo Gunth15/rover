@@ -33,6 +33,11 @@ const GET_CURRENT_VERSION =
     \\WHERE applied_at IS NOT NULL
     \\;
 ;
+const GET_OLDEST_POSSIBLE_VERSION =
+    \\SELECT COALESCE(MAX(version),0)
+    \\FROM rover_migrations
+    \\;
+;
 
 const UPDATE_APPLIED_AT =
     \\UPDATE rover_migrations
@@ -150,7 +155,7 @@ pub fn create(
     var name_buff: [256]u8 = undefined;
     var fname: std.ArrayList(u8) = .initBuffer(&name_buff);
 
-    var v_stmt = try db.prepare(GET_CURRENT_VERSION);
+    var v_stmt = try db.prepare(GET_OLDEST_POSSIBLE_VERSION);
     defer v_stmt.finalize();
 
     const version = (try v_stmt.QueryOnce(struct { u64 })).@"0";
@@ -167,6 +172,7 @@ pub fn create(
     try add_stmt.bind(1, Sql.Text{ .data = fname.items });
     try add_stmt.exec();
 }
+
 pub fn upTo(
     io: std.Io,
     alllocator: std.mem.Allocator,
@@ -278,7 +284,7 @@ pub fn getVersion(
 }
 pub fn status(
     io: std.Io,
-    writer: std.Io.Writer,
+    writer: *std.Io.Writer,
     migration_dir: std.Io.Dir,
     database_file: [:0]const u8,
 ) !void {
@@ -289,12 +295,12 @@ pub fn status(
 
     writer.writeAll("Applied At                  Migration  \n") catch {};
     writer.writeAll("=======================================\n") catch {};
-    const iter = stmt.Query(MigrationRow);
+    var iter = stmt.Query(MigrationRow);
     while (try iter.next()) {
         const mig = try iter.row();
         writer.print("{s} -- {s}\n", .{
-            mig.applied_at.?,
-            mig.name,
+            mig.applied_at.?.data,
+            mig.name.data,
         }) catch {};
     }
 }

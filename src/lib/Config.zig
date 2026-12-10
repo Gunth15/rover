@@ -2,9 +2,11 @@ const std = @import("std");
 const Io = std.Io;
 const lib = @import("lib.zig");
 const Lua = lib.Lua;
-const cli = lib.Util.parser;
+const cli = lib.Util.cli;
 
 const Config = @This();
+
+pub const default_path: [:0]const u8 = "config.lua";
 
 arena: std.heap.ArenaAllocator,
 address: std.Io.net.IpAddress,
@@ -13,6 +15,8 @@ max_read: usize,
 main_file: [:0]const u8,
 single_threaded: bool,
 lua_threads: usize,
+migration_dir: [:0]const u8,
+database: [:0]const u8,
 
 pub const Error = error{
     InvalidAddress,
@@ -29,6 +33,8 @@ pub const Partial = struct {
     main_file: ?[:0]const u8 = null,
     single_threaded: ?bool = null,
     lua_threads: ?usize = null,
+    migration_dir: ?[:0]const u8 = null,
+    database: ?[:0]const u8 = null,
 
     pub inline fn merge(base: Partial, over: Partial) Partial {
         var out = base;
@@ -38,7 +44,9 @@ pub const Partial = struct {
         return out;
     }
 
-    pub inline fn fromArgs(args: cli.Args) Partial {
+    /// Build CLI overrides for `rover run`. Fields the user did not pass stay
+    /// null so the corresponding config.lua value is preserved.
+    pub inline fn fromRun(args: cli.RunArgs) Partial {
         return .{
             .address = args.addr,
             .memory = args.memory,
@@ -47,6 +55,10 @@ pub const Partial = struct {
             .single_threaded = args.single_threaded,
             .lua_threads = args.lua_threads,
         };
+    }
+
+    pub inline fn fromRoute(args: cli.RouteArgs) Partial {
+        return .{ .main_file = args.file };
     }
 
     pub inline fn fromLua(io: std.Io, alloc: std.mem.Allocator, file_path: [:0]const u8) Error!Partial {
@@ -83,6 +95,12 @@ pub const Partial = struct {
         if (try readGlobal(&lua, Lua.Integer, "LUA_THREADS", .number)) |n| {
             p.lua_threads = std.math.cast(usize, n) orelse return error.OutOfRange;
         }
+        if (try readGlobal(&lua, Lua.String, "MIGRATIONS", .string)) |s| {
+            p.migration_dir = try alloc.dupeSentinel(u8, s, 0);
+        }
+        if (try readGlobal(&lua, Lua.String, "DATABASE", .string)) |s| {
+            p.database = try alloc.dupeSentinel(u8, s, 0);
+        }
         return p;
     }
 };
@@ -106,6 +124,8 @@ inline fn defaults() Partial {
         .main_file = "main.lua",
         .single_threaded = false,
         .lua_threads = std.Thread.getCpuCount() catch 1,
+        .migration_dir = "migrations",
+        .database = "database.db",
     };
 }
 
@@ -132,9 +152,47 @@ pub fn load(
         .main_file = try a.dupeSentinel(u8, merged.main_file.?, 0),
         .single_threaded = merged.single_threaded.?,
         .lua_threads = if (merged.single_threaded.?) 1 else merged.lua_threads.?,
+        .migration_dir = try a.dupeSentinel(u8, merged.migration_dir.?, 0),
+        .database = try a.dupeSentinel(u8, merged.database.?, 0),
     };
 }
 
 pub fn deinit(config: *Config) void {
     config.arena.deinit();
+}
+
+test "CLI omissions leave config file values intact" {
+    const lua: Partial = .{
+        .max_read = 1024,
+        .single_threaded = true,
+        .main_file = "lua-main.lua",
+    };
+    const merged = defaults().merge(lua).merge(Partial.fromRun(.{}));
+
+    try std.testing.expectEqual(@as(usize, 1024), merged.max_read.?);
+    try std.testing.expectEqual(true, merged.single_threaded.?);
+    try std.testing.expectEqualStrings("lua-main.lua", merged.main_file.?);
+}
+
+test "explicit CLI values override config file values" {
+    const lua: Partial = .{
+        .max_read = 1024,
+        .single_threaded = true,
+    };
+    const merged = defaults().merge(lua).merge(Partial.fromRun(.{
+        .read = 2048,
+        .single_threaded = false,
+    }));
+
+    try std.testing.expectEqual(@as(usize, 2048), merged.max_read.?);
+    try std.testing.expectEqual(false, merged.single_threaded.?);
+}
+
+test "missing config file leaves defaults intact" {
+    var config = try Config.load("this-file-does-not-exist.lua", .{});
+    defer config.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4096), config.max_read);
+    try std.testing.expectEqualStrings("main.lua", config.main_file);
+    try std.testing.expectEqual(false, config.single_threaded);
 }
