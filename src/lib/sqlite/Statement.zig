@@ -62,26 +62,28 @@ pub inline fn row(stmt: *Statement, T: type) TypeError!T {
 //NOTE: blobs and strings are borrowed
 pub inline fn column(stmt: *Statement, T: type, i: usize) TypeError!T {
     const info = @typeInfo(T);
+    const Value = if (info == .optional) info.optional.child else T;
+    const value_info = @typeInfo(Value);
 
     switch (c.sqlite3_column_type(stmt.stmt, i)) {
         c.SQLITE_INTEGER => {
-            if (info != .int) return TypeError.ExpectedInt64;
+            if (value_info != .int) return TypeError.ExpectedInt64;
             const int: i64 = c.sqlite3_column_int64(stmt.stmt, i);
             return @intCast(int);
         },
         c.SQLITE_FLOAT => {
-            if (info != .float) return TypeError.ExpectedFloat;
+            if (value_info != .float) return TypeError.ExpectedFloat;
             const float: f64 = c.sqlite3_column_double(stmt.stmt, i);
             return @floatCast(float);
         },
         c.SQLITE_TEXT => {
-            if (T != sqlite.Text) return TypeError.ExpectedText;
+            if (Value != sqlite.Text) return TypeError.ExpectedText;
             const len: u64 = @intCast(c.sqlite3_column_bytes(stmt.stmt, i));
             const text: [*]const u8 = @ptrCast(@alignCast(c.sqlite3_column_text(stmt.stmt, i)));
             return sqlite.Text{ .data = text[0..len] };
         },
         c.SQLITE_BLOB => {
-            if (T != sqlite.Blob) return TypeError.ExpectedBlob;
+            if (Value != sqlite.Blob) return TypeError.ExpectedBlob;
             const len: u64 = @intCast(c.sqlite3_column_bytes(stmt.stmt, i));
             const blob: [*]const u8 = @ptrCast(@alignCast(c.sqlite3_column_blob(stmt.stmt, i)));
             return sqlite.Blob{ .data = blob[0..len] };
@@ -160,7 +162,7 @@ pub inline fn bindInt(stmnt: *Statement, idx: usize, int: isize) err.Error!void 
         c.sqlite3_bind_int64(
             stmnt.stmt,
             @intCast(idx),
-            @as(c_int, @intCast(int)),
+            @as(c_long, @intCast(int)),
         ),
     );
 }

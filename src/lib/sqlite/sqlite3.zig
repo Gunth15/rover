@@ -31,7 +31,8 @@ pub fn exec(db: *Sqlite, statement: []const u8) err.Error!void {
 }
 
 pub fn errmsg(db: *Sqlite) [:0]const u8 {
-    return c.sqlite3_errmsg(db.db);
+    const message: [*:0]const u8 = @ptrCast(c.sqlite3_errmsg(db.db));
+    return std.mem.span(message);
 }
 pub fn close(db: *Sqlite) void {
     _ = c.sqlite3_close(db.db);

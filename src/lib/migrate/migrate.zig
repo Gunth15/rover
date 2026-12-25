@@ -1,6 +1,13 @@
+io: std.Io,
+arena: std.heap.ArenaAllocator,
+dir: std.Io.Dir,
+db: Sql,
+fail_str: ?[]const u8,
+
 const std = @import("std");
 const lib = @import("../lib.zig");
 const Sql = lib.Sqlite;
+const Migrator = @This();
 const MIGRATION_TEMPLATE =
     \\-- RoverUp
     \\
@@ -57,7 +64,7 @@ const GET_MIGRATIONS_UP_TO_N =
 const GET_MIGRATIONS_DOWN_TO_N =
     \\SELECT version, name, applied_at
     \\FROM rover_migrations 
-    \\WHERE version >= ? AND version < (
+    \\WHERE version > ? AND version <= (
     \\  SELECT COALESCE(MAX(version),0)
     \\  FROM rover_migrations
     \\  WHERE applied_at IS NOT NULL
@@ -78,6 +85,10 @@ const MigrationRow = struct {
     version: u64,
     name: Sql.Text,
     applied_at: ?Sql.Text,
+};
+const MigrationTarget = struct {
+    version: u64,
+    name: []const u8,
 };
 const MigrationFile = struct {
     const Token = enum {
@@ -110,6 +121,10 @@ const MigrationFile = struct {
                 if (std.mem.eql(u8, RoverDown, try r.peek(RoverDown.len))) {
                     r.toss(RoverDown.len);
                     mfile.up = try alloc_writer.toOwnedSlice();
+                    if (std.mem.trim(u8, mfile.up, " \t\r\n").len == 0) {
+                        allocator.free(mfile.up);
+                        return error.EmptyRoverUp;
+                    }
                     alloc_writer.clearRetainingCapacity();
                     continue :token .rover_down;
                 }
@@ -120,6 +135,11 @@ const MigrationFile = struct {
             .rover_down => {
                 _ = try r.streamRemaining(&alloc_writer.writer);
                 mfile.down = try alloc_writer.toOwnedSlice();
+                if (std.mem.trim(u8, mfile.down, " \t\r\n").len == 0) {
+                    allocator.free(mfile.down);
+                    allocator.free(mfile.up);
+                    return error.EmptyRoverDown;
+                }
                 continue :token .eof;
             },
             .eof => return mfile,
@@ -133,185 +153,22 @@ const MigrationFile = struct {
     }
 };
 
-inline fn migrationFailure(w: *std.Io.Writer, e: anyerror) void {
-    w.writeAll("Migration command Failed: ") catch {};
-    w.print("{s}", .{@errorName(e)}) catch {};
-    if (Sql.err.messageFromError(e)) |message| {
-        w.print(" (Sqlite code {d}: {s})", .{ Sql.err.codeFromError(e).?, message }) catch {};
-    }
-    w.writeAll("\n") catch {};
-}
+pub inline fn init(io: std.Io, allocator: std.mem.Allocator, migration_dir: []const u8, database_file: [:0]const u8) !Migrator {
+    const dir = std.Io.Dir.cwd().openDir(io, migration_dir, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => dir: {
+            try std.Io.Dir.cwd().createDir(io, migration_dir, .default_dir);
+            break :dir try std.Io.Dir.cwd().openDir(io, migration_dir, .{ .iterate = true });
+        },
+        else => return e,
+    };
+    errdefer dir.close(io);
 
-pub fn create(
-    io: std.Io,
-    migration_dir: std.Io.Dir,
-    database_file: [:0]const u8,
-    filename: []const u8,
-) !void {
-    //TODO: remove allocator requirment since filames can only be 256 characters realistically
-    var db = try initDb(io, migration_dir, database_file);
-    defer db.close();
-
-    var name_buff: [256]u8 = undefined;
-    var fname: std.ArrayList(u8) = .initBuffer(&name_buff);
-
-    var v_stmt = try db.prepare(GET_OLDEST_POSSIBLE_VERSION);
-    defer v_stmt.finalize();
-
-    const version = (try v_stmt.QueryOnce(struct { u64 })).@"0";
-
-    try fname.printBounded("{d:0>4}_{s}.sql", .{ version, filename });
-
-    const new_migration = try migration_dir.createFile(io, fname.items, .{});
-    defer new_migration.close(io);
-    try new_migration.writeStreamingAll(io, MIGRATION_TEMPLATE);
-
-    var add_stmt = try db.prepare(ADD_MIGRATION);
-    defer add_stmt.finalize();
-
-    try add_stmt.bind(1, Sql.Text{ .data = fname.items });
-    try add_stmt.exec();
-}
-
-pub fn upTo(
-    io: std.Io,
-    alllocator: std.mem.Allocator,
-    migration_dir: std.Io.Dir,
-    database_file: [:0]const u8,
-    version: u64,
-) !void {
-    var rbuff: [4096]u8 = undefined;
-    var db = try initDb(io, migration_dir, database_file);
-    defer db.close();
-
-    var get_smt = try db.prepare(GET_MIGRATIONS_UP_TO_N);
-    defer get_smt.finalize();
-
-    try get_smt.bind(1, version);
-
-    var iter = get_smt.Query(MigrationRow);
-
-    var update_smt = try db.prepare(UPDATE_APPLIED_AT);
-    defer update_smt.finalize();
-
-    while (try iter.next()) {
-        const row: MigrationRow = try iter.row();
-
-        //if not applied, apply it
-        if (row.applied_at != null) continue;
-
-        //Parse Migration file
-        const fname = row.name;
-
-        // Run necesarry migration
-        const file = try migration_dir.openFile(io, fname.data, .{});
-        defer file.close(io);
-
-        var reader = file.reader(io, &rbuff);
-
-        var migration = try MigrationFile.parse(&reader.interface, alllocator);
-        defer migration.deinit(alllocator);
-
-        try db.exec(migration.up);
-
-        //Update migration table
-        try update_smt.bind(1, row.version);
-        try update_smt.exec();
-        try update_smt.reset();
-    }
-}
-
-pub fn downTo(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    migration_dir: std.Io.Dir,
-    database_file: [:0]const u8,
-    version: u64,
-) !void {
-    var rbuff: [4096]u8 = undefined;
-    var db = try initDb(io, migration_dir, database_file);
-    defer db.close();
-
-    var get_smt = try db.prepare(GET_MIGRATIONS_DOWN_TO_N);
-    defer get_smt.finalize();
-
-    try get_smt.bind(1, version);
-
-    var iter = get_smt.Query(MigrationRow);
-
-    var del_smt = try db.prepare(DELETE_MIGRATION);
-    defer del_smt.finalize();
-
-    while (try iter.next()) {
-        const row: MigrationRow = try iter.row();
-
-        //if not applied, apply it
-        if (row.applied_at != null) continue;
-
-        //Parse Migration file
-        const fname = row.name;
-
-        // Run necesarry migration
-        const file = try migration_dir.openFile(io, fname.data, .{});
-        defer file.close(io);
-
-        var reader = file.reader(io, &rbuff);
-
-        var migration = try MigrationFile.parse(&reader.interface, allocator);
-        defer migration.deinit(allocator);
-
-        try db.exec(migration.down);
-
-        //Update migration table
-        try del_smt.bind(1, row.version);
-        try del_smt.exec();
-        try del_smt.reset();
-    }
-}
-pub fn getVersion(
-    io: std.Io,
-    writer: *std.Io.Writer,
-    migration_dir: std.Io.Dir,
-    database_file: [:0]const u8,
-) !void {
-    var db = try initDb(io, migration_dir, database_file);
-
-    var stmt = try db.prepare(GET_CURRENT_VERSION);
-    defer stmt.finalize();
-
-    const version, _ = try stmt.QueryOnce(struct { u64 });
-    writer.print("Database version: {d:0>4}\n", .{version});
-}
-pub fn status(
-    io: std.Io,
-    writer: *std.Io.Writer,
-    migration_dir: std.Io.Dir,
-    database_file: [:0]const u8,
-) !void {
-    var db = try initDb(io, migration_dir, database_file);
-
-    var stmt = try db.prepare(GET_ALL_MIGRATIONS);
-    defer stmt.finalize();
-
-    writer.writeAll("Applied At                  Migration  \n") catch {};
-    writer.writeAll("=======================================\n") catch {};
-    var iter = stmt.Query(MigrationRow);
-    while (try iter.next()) {
-        const mig = try iter.row();
-        writer.print("{s} -- {s}\n", .{
-            mig.applied_at.?.data,
-            mig.name.data,
-        }) catch {};
-    }
-}
-
-inline fn initDb(io: std.Io, migration_dir: std.Io.Dir, database_file: [:0]const u8) !Sql {
     var db = try Sql.open(database_file);
     errdefer db.close();
 
     try db.exec(CREATE_MIGRATION_TABLE_STATEMENT);
 
-    var iter = migration_dir.iterate();
+    var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         const filename = entry.name;
 
@@ -323,32 +180,264 @@ inline fn initDb(io: std.Io, migration_dir: std.Io.Dir, database_file: [:0]const
         try add_stmt.exec();
     }
 
-    return db;
+    return .{
+        .io = io,
+        .dir = dir,
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .db = db,
+        .fail_str = null,
+    };
+}
+pub inline fn deinit(m: *Migrator) void {
+    m.db.close();
+    m.arena.deinit();
+    m.dir.close(m.io);
 }
 
-fn initTestEnvironment(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-) !struct { std.testing.TmpDir, std.Io.Dir, std.ArrayList(u8) } {
+pub fn create(m: *Migrator, filename: []const u8) error{MigrationFailed}!void {
+    var name_buff: [256]u8 = undefined;
+    var fname: std.ArrayList(u8) = .initBuffer(&name_buff);
+
+    var v_stmt = m.db.prepare(GET_OLDEST_POSSIBLE_VERSION) catch
+        return m.fail("Failed to create migration '{s}': preparing version query: {s}", .{ filename, m.db.errmsg() });
+    defer v_stmt.finalize();
+
+    const version = (v_stmt.QueryOnce(struct { u64 }) catch
+        return m.fail("Failed to create migration '{s}': reading version: {s}", .{ filename, m.db.errmsg() })).@"0";
+
+    fname.printBounded("{d:0>4}_{s}.sql", .{ version, filename }) catch
+        return m.fail("Failed to create migration '{s}': filename is too long", .{filename});
+
+    const new_migration = m.dir.createFile(m.io, fname.items, .{ .exclusive = true }) catch |e| switch (e) {
+        error.PathAlreadyExists => return m.fail("Failed to create migration '{s}': file '{s}' already exists", .{ filename, fname.items }),
+        else => return m.fail("Failed to create migration '{s}': creating file '{s}': {s}", .{ filename, fname.items, @errorName(e) }),
+    };
+
+    new_migration.writeStreamingAll(m.io, MIGRATION_TEMPLATE) catch |e| {
+        new_migration.close(m.io);
+        m.dir.deleteFile(m.io, fname.items) catch {};
+        return m.fail("Failed to create migration '{s}': writing file '{s}': {s}", .{ filename, fname.items, @errorName(e) });
+    };
+    new_migration.close(m.io);
+
+    errdefer m.dir.deleteFile(m.io, fname.items) catch {};
+
+    var add_stmt = m.db.prepare(ADD_MIGRATION) catch
+        return m.fail("Failed to create migration '{s}': preparing insert: {s}", .{ fname.items, m.db.errmsg() });
+    defer add_stmt.finalize();
+
+    add_stmt.bind(1, Sql.Text{ .data = fname.items }) catch
+        return m.fail("Failed to create migration '{s}': binding filename: {s}", .{ fname.items, m.db.errmsg() });
+
+    add_stmt.exec() catch
+        return m.fail("Failed to create migration '{s}': recording migration: {s}", .{ fname.items, m.db.errmsg() });
+}
+
+pub fn upTo(m: *Migrator, version: u64) error{MigrationFailed}!void {
+    const allocator = m.arena.allocator();
+    const targets = try m.collectTargets(GET_MIGRATIONS_UP_TO_N, version, false, "upgrade");
+
+    var update_smt = m.db.prepare(UPDATE_APPLIED_AT) catch
+        return m.fail("Failed to upgrade to version {d}: preparing applied_at update: {s}", .{ version, m.db.errmsg() });
+    defer update_smt.finalize();
+
+    for (targets) |target| {
+        var rbuff: [4096]u8 = undefined;
+
+        //TRANSACTION START
+        m.db.exec("BEGIN IMMEDIATE") catch return m.fail("Failed to upgrade to version {d}: starting transaction for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        errdefer m.db.exec("ROLLBACK") catch {};
+
+        const file = m.dir.openFile(m.io, target.name, .{}) catch |e| return m.fail("Failed to upgrade to version {d}: opening '{s}': {s}", .{ version, target.name, @errorName(e) });
+        defer file.close(m.io);
+
+        var reader = file.reader(m.io, &rbuff);
+
+        var migration = MigrationFile.parse(&reader.interface, allocator) catch |e| switch (e) {
+            error.EmptyRoverUp => return m.fail("Failed to upgrade to version {d}: migration '{s}' has an empty RoverUp section", .{ version, target.name }),
+            error.EmptyRoverDown => return m.fail("Failed to upgrade to version {d}: migration '{s}' has an empty RoverDown section", .{ version, target.name }),
+            else => return m.fail("Failed to upgrade to version {d}: parsing '{s}': {s}", .{ version, target.name, @errorName(e) }),
+        };
+        defer migration.deinit(allocator);
+
+        m.db.exec(migration.up) catch |e| return m.fail("Failed to upgrade to version {d}: executing '{s}': {s} ({s})", .{ version, target.name, m.db.errmsg(), @errorName(e) });
+
+        update_smt.bind(1, target.version) catch return m.fail("Failed to upgrade to version {d}: binding record update for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        update_smt.exec() catch return m.fail("Failed to upgrade to version {d}: recording '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        update_smt.reset() catch return m.fail("Failed to upgrade to version {d}: resetting record update for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+
+        m.db.exec("COMMIT") catch return m.fail("Failed to upgrade to version {d}: committing '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        //TRANSACTION END
+    }
+}
+
+pub fn downTo(m: *Migrator, version: u64) error{MigrationFailed}!void {
+    const allocator = m.arena.allocator();
+    const targets = try m.collectTargets(GET_MIGRATIONS_DOWN_TO_N, version, true, "downgrade");
+
+    var del_smt = m.db.prepare(DELETE_MIGRATION) catch
+        return m.fail("Failed to downgrade to version {d}: preparing migration delete: {s}", .{ version, m.db.errmsg() });
+    defer del_smt.finalize();
+
+    for (targets) |target| {
+        var rbuff: [4096]u8 = undefined;
+
+        //TRANSACTION BEGIN
+        m.db.exec("BEGIN IMMEDIATE") catch return m.fail("Failed to downgrade to version {d}: starting transaction for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        errdefer m.db.exec("ROLLBACK") catch {};
+
+        const file = m.dir.openFile(m.io, target.name, .{}) catch |e| return m.fail("Failed to downgrade to version {d}: opening '{s}': {s}", .{ version, target.name, @errorName(e) });
+        defer file.close(m.io);
+
+        var reader = file.reader(m.io, &rbuff);
+
+        var migration = MigrationFile.parse(&reader.interface, allocator) catch |e| switch (e) {
+            error.EmptyRoverUp => return m.fail("Failed to downgrade to version {d}: migration '{s}' has an empty RoverUp section", .{ version, target.name }),
+            error.EmptyRoverDown => return m.fail("Failed to downgrade to version {d}: migration '{s}' has an empty RoverDown section", .{ version, target.name }),
+            else => return m.fail("Failed to downgrade to version {d}: parsing '{s}': {s}", .{ version, target.name, @errorName(e) }),
+        };
+        defer migration.deinit(allocator);
+
+        m.db.exec(migration.down) catch |e| return m.fail("Failed to downgrade to version {d}: executing '{s}': {s} ({s})", .{ version, target.name, m.db.errmsg(), @errorName(e) });
+
+        del_smt.bind(1, target.version) catch return m.fail("Failed to downgrade to version {d}: binding delete for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        del_smt.exec() catch return m.fail("Failed to downgrade to version {d}: deleting record for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        del_smt.reset() catch return m.fail("Failed to downgrade to version {d}: resetting delete for '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+
+        m.db.exec("COMMIT") catch return m.fail("Failed to downgrade to version {d}: committing '{s}': {s}", .{ version, target.name, m.db.errmsg() });
+        //TRANSACTION END
+    }
+}
+pub fn getVersion(m: *Migrator, writer: *std.Io.Writer) error{MigrationFailed}!void {
+    var stmt = m.db.prepare(GET_CURRENT_VERSION) catch
+        return m.fail("Failed to get database version: preparing query: {s}", .{m.db.errmsg()});
+    defer stmt.finalize();
+
+    const version = (stmt.QueryOnce(struct { u64 }) catch |e|
+        return m.fail("Failed to get database version: reading query: {s} ({s})", .{ m.db.errmsg(), @errorName(e) })).@"0";
+
+    writer.print("Database version: {d:0>4}\n", .{version}) catch |e|
+        return m.fail("Failed to write database version: {s}", .{@errorName(e)});
+}
+pub fn status(m: *Migrator, writer: *std.Io.Writer) error{MigrationFailed}!void {
+    var stmt = m.db.prepare(GET_ALL_MIGRATIONS) catch
+        return m.fail("Failed to list migrations: preparing query: {s}", .{m.db.errmsg()});
+    defer stmt.finalize();
+
+    writer.writeAll("Applied At                  Migration  \n") catch |e| return m.fail("Failed to write migration status: {s}", .{@errorName(e)});
+    writer.writeAll("=======================================\n") catch |e| return m.fail("Failed to write migration status: {s}", .{@errorName(e)});
+
+    var iter = stmt.Query(MigrationRow);
+    while (iter.next() catch return m.fail(
+        "Failed to list migrations: {s}",
+        .{m.db.errmsg()},
+    )) {
+        const mig = iter.row() catch |e| return m.fail("Failed to read migration row: {s}", .{@errorName(e)});
+
+        writer.print("{s} -- {s}\n", .{
+            mig.applied_at.?.data,
+            mig.name.data,
+        }) catch |e| return m.fail("Failed to write migration status: {s}", .{@errorName(e)});
+    }
+}
+
+fn collectTargets(
+    m: *Migrator,
+    query: []const u8,
+    version: u64,
+    only_applied: bool,
+    action: []const u8,
+) error{MigrationFailed}![]MigrationTarget {
+    const allocator = m.arena.allocator();
+
+    var stmt = m.db.prepare(query) catch return m.fail("Failed to {s} to version {d}: preparing migration query: {s}", .{ action, version, m.db.errmsg() });
+    defer stmt.finalize();
+
+    stmt.bind(1, version) catch return m.fail("Failed to {s} to version {d}: binding target version: {s}", .{ action, version, m.db.errmsg() });
+
+    var iter = stmt.Query(MigrationRow);
+    var targets: std.ArrayList(MigrationTarget) = .empty;
+
+    while (iter.next() catch return m.fail(
+        "Failed to {s} to version {d}: listing migrations: {s}",
+        .{ action, version, m.db.errmsg() },
+    )) {
+        const row = iter.row() catch |e| return m.fail("Failed to {s} to version {d}: reading migration row: {s}", .{ action, version, @errorName(e) });
+
+        if ((row.applied_at != null) != only_applied) continue;
+
+        const name = allocator.dupe(u8, row.name.data) catch return m.fail("Failed to {s} to version {d}: out of memory copying migration name", .{ action, version });
+
+        targets.append(allocator, .{ .version = row.version, .name = name }) catch return m.fail("Failed to {s} to version {d}: out of memory collecting migrations", .{ action, version });
+    }
+
+    return targets.items;
+}
+
+inline fn fail(m: *Migrator, comptime fmt: []const u8, args: anytype) error{MigrationFailed} {
+    const allocator = m.arena.allocator();
+
+    var str_builder: std.ArrayList(u8) = .empty;
+    str_builder.print(allocator, fmt ++ "\n", args) catch @panic("Unrecoverable error while formatting error string");
+
+    m.fail_str = str_builder.items;
+    return error.MigrationFailed;
+}
+
+const TestEnvironment = struct {
+    tmp: std.testing.TmpDir,
+    migration_dir_path: std.ArrayList(u8),
+    db_name: std.ArrayList(u8),
+
+    fn deinit(env: *TestEnvironment, allocator: std.mem.Allocator) void {
+        env.migration_dir_path.deinit(allocator);
+        env.db_name.deinit(allocator);
+        env.tmp.cleanup();
+    }
+
+    fn openMigrator(env: *TestEnvironment, io: std.Io, allocator: std.mem.Allocator) !Migrator {
+        return init(
+            io,
+            allocator,
+            env.migration_dir_path.items[0 .. env.migration_dir_path.items.len - 1],
+            @as([:0]const u8, @ptrCast(env.db_name.items)),
+        );
+    }
+};
+
+fn initTestEnvironment(io: std.Io, allocator: std.mem.Allocator) !TestEnvironment {
     var path_buf: [4096]u8 = undefined;
 
     var test_dir = std.testing.tmpDir(.{});
-
-    try test_dir.dir.createDirPath(io, "./migrations");
     errdefer test_dir.cleanup();
 
-    const migration_dir = try test_dir.dir.openDir(io, "./migrations", .{ .iterate = true });
+    try test_dir.dir.createDirPath(io, "./migrations");
 
     const len = try test_dir.dir.realPath(io, &path_buf);
 
+    var migration_dir_path: std.ArrayList(u8) = try .initCapacity(allocator, 4096 + 14);
+    errdefer migration_dir_path.deinit(allocator);
+    migration_dir_path.appendSliceAssumeCapacity(path_buf[0..len]);
+    migration_dir_path.appendSliceAssumeCapacity("/migrations");
+    migration_dir_path.appendAssumeCapacity(0);
+
     var db_name: std.ArrayList(u8) = try .initCapacity(allocator, 4096 + 14);
     errdefer db_name.deinit(allocator);
-
     db_name.appendSliceAssumeCapacity(path_buf[0..len]);
     db_name.appendSliceAssumeCapacity("/database.sql");
     db_name.appendAssumeCapacity(0);
 
-    return .{ test_dir, migration_dir, db_name };
+    return .{
+        .tmp = test_dir,
+        .migration_dir_path = migration_dir_path,
+        .db_name = db_name,
+    };
+}
+
+fn writeMigration(m: *Migrator, filename: []const u8, contents: []const u8) !void {
+    var f = try m.dir.openFile(m.io, filename, .{ .mode = .write_only });
+    defer f.close(m.io);
+    try f.writeStreamingAll(m.io, contents);
 }
 
 const TEST_MIGRATION =
@@ -367,15 +456,14 @@ test "create migration file" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
-    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
-    defer {
-        tmp.cleanup();
-        db_name.deinit(allocator);
-    }
+    var env = try initTestEnvironment(io, allocator);
+    defer env.deinit(allocator);
 
-    create(io, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), "test_migration") catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to create migration test: {s}", .{err});
+    var migrator = try env.openMigrator(io, allocator);
+    defer migrator.deinit();
+
+    migrator.create("test_migration") catch |e| {
+        std.testing.failPrint("Failed to create migration test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 }
@@ -383,25 +471,21 @@ test "can update db" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
-    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
-    defer {
-        tmp.cleanup();
-        db_name.deinit(allocator);
-    }
+    var env = try initTestEnvironment(io, allocator);
+    defer env.deinit(allocator);
 
-    create(io, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), "test_migration") catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to create migration test: {s}", .{err});
+    var migrator = try env.openMigrator(io, allocator);
+    defer migrator.deinit();
+
+    migrator.create("test_migration") catch |e| {
+        std.testing.failPrint("Failed to create migration test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 
-    var f = try migration_dir.openFile(io, "0000_test_migration.sql", .{ .mode = .write_only });
-    try f.writeStreamingAll(io, TEST_MIGRATION);
-    f.close(io);
+    try writeMigration(&migrator, "0000_test_migration.sql", TEST_MIGRATION);
 
-    upTo(io, allocator, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), 1) catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to update test: {s}", .{err});
+    migrator.upTo(1) catch |e| {
+        std.testing.failPrint("Failed to update test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 }
@@ -409,31 +493,26 @@ test "can rollback db" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
-    var tmp, const migration_dir, var db_name = try initTestEnvironment(io, allocator);
-    defer {
-        tmp.cleanup();
-        db_name.deinit(allocator);
-    }
+    var env = try initTestEnvironment(io, allocator);
+    defer env.deinit(allocator);
 
-    create(io, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), "test_migration") catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to create migration test: {s}", .{err});
+    var migrator = try env.openMigrator(io, allocator);
+    defer migrator.deinit();
+
+    migrator.create("test_migration") catch |e| {
+        std.testing.failPrint("Failed to create migration test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 
-    var f = try migration_dir.openFile(io, "0000_test_migration.sql", .{ .mode = .write_only });
-    try f.writeStreamingAll(io, TEST_MIGRATION);
-    f.close(io);
+    try writeMigration(&migrator, "0000_test_migration.sql", TEST_MIGRATION);
 
-    upTo(io, allocator, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), 1) catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to update test: {s}", .{err});
+    migrator.upTo(1) catch |e| {
+        std.testing.failPrint("Failed to update test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 
-    downTo(io, allocator, migration_dir, @as([:0]const u8, @ptrCast(db_name.items)), 0) catch |e| {
-        const err: [:0]const u8 = Sql.err.messageFromError(e) orelse @errorName(e);
-        std.testing.failPrint("Failed to update test: {s}", .{err});
+    migrator.downTo(0) catch |e| {
+        std.testing.failPrint("Failed to update test: {s}", .{migrator.fail_str orelse @errorName(e)});
         return e;
     };
 }

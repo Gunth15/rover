@@ -9,7 +9,7 @@ const cli = lib.Util.cli;
 const parse = cli.parse;
 const CLI = cli.CLI;
 const Config = lib.Config;
-const migrate = lib.migrate;
+const Migrator = lib.migrate;
 
 pub fn main(init: std.process.Init) !void {
     var wbuff: [4096]u8 = undefined;
@@ -139,11 +139,7 @@ inline fn migrations(args: cli.MigrationsArgs) !void {
     var conf = try Config.load(config_path, .{});
     defer conf.deinit();
 
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var threaded = std.Io.Threaded.init(alloc, .{});
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -151,20 +147,13 @@ inline fn migrations(args: cli.MigrationsArgs) !void {
     var writer = std.Io.File.stdout().writer(io, &buff);
     defer writer.flush() catch {};
 
-    const migration_dir = std.Io.Dir.cwd().openDir(io, conf.migration_dir, .{ .iterate = true }) catch |e| switch (e) {
-        error.FileNotFound => dir: {
-            try std.Io.Dir.cwd().createDir(io, conf.migration_dir, .default_dir);
-            break :dir try std.Io.Dir.cwd().openDir(io, conf.migration_dir, .{ .iterate = true });
-        },
-        else => return e,
-    };
-    defer migration_dir.close(io);
-
+    var migrator: Migrator = try .init(io, std.heap.page_allocator, conf.migration_dir, conf.database);
     switch (args.action) {
-        .create => |fname| try migrate.create(io, migration_dir, conf.database, fname),
-        .status => try migrate.status(io, &writer.interface, migration_dir, conf.database),
-        .up_to => |version| try migrate.upTo(io, alloc, migration_dir, conf.database, version),
-        .down_to => |version| try migrate.downTo(io, alloc, migration_dir, conf.database, version),
+        .create => |fname| migrator.create(fname) catch writer.interface.writeAll(migrator.fail_str.?) catch {},
+        .status => migrator.status(&writer.interface) catch writer.interface.writeAll(migrator.fail_str.?) catch {},
+        .up_to => |version| migrator.upTo(version) catch writer.interface.writeAll(migrator.fail_str.?) catch {},
+        .down_to => |version| migrator.downTo(version) catch writer.interface.writeAll(migrator.fail_str.?) catch {},
+        .version => migrator.getVersion(&writer.interface) catch writer.interface.writeAll(migrator.fail_str.?) catch {},
         .help => unreachable,
     }
 }

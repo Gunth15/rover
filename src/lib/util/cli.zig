@@ -82,8 +82,8 @@ const HELPMIGRATIONS =
     \\
     \\Sub Commands:
     \\  create <filename>                Create a new migration
-    \\  up-to   <version>                Upgrades database to given version or the highest version possible
-    \\  down-to <version>                Downgrades database to given version
+    \\  up_to   <version>                Upgrades database to given version or the highest version possible
+    \\  down_to <version>                Downgrades database to given version
     \\  status                           Print status of all migrations
     \\  version                          Print current database version
     \\  help                             Print this help message
@@ -268,6 +268,7 @@ pub const MigrationArgs = union(enum) {
     up_to: usize,
     down_to: usize,
     status,
+    version,
     help,
     inline fn parse(args: *MigrationArgs, command: []const u8, w_err: *std.Io.Writer, w_out: *std.Io.Writer, iter: *std.process.Args.Iterator) void {
         if (std.mem.eql(u8, "create", command)) {
@@ -275,18 +276,20 @@ pub const MigrationArgs = union(enum) {
             args.* = .{ .create = migration_name };
         } else if (std.mem.eql(u8, "up_to", command)) {
             const number = number: {
-                const maybe_number = iter.next() orelse break :number std.math.maxInt(usize);
+                const maybe_number = iter.next() orelse break :number std.math.maxInt(isize);
                 break :number parseInt(maybe_number) catch args.err(w_err, "Invalid number for up_to: {s}", .{maybe_number});
             };
             args.* = .{ .up_to = number };
         } else if (std.mem.eql(u8, "down_to", command)) {
             const number = number: {
-                const maybe_number = iter.next() orelse break :number std.math.maxInt(usize);
+                const maybe_number = iter.next() orelse break :number 0;
                 break :number parseInt(maybe_number) catch args.err(w_err, "Invalid number down_to: {s}", .{maybe_number});
             };
             args.* = .{ .down_to = number };
         } else if (std.mem.eql(u8, "status", command)) {
             args.* = .status;
+        } else if (std.mem.eql(u8, "version", command)) {
+            args.* = .version;
         } else if (std.mem.eql(u8, "help", command)) exitHelp(w_out, HELPMIGRATIONS)
         //
         else args.err(w_err, "Invalid command: {s}", .{command});
